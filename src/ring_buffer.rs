@@ -9,13 +9,18 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed}
 /// calls on different slots see the same rates as if they had recorded one at a time in
 /// that order, as with a lock. Once calls complete, `card` is exactly the number of
 /// failures in the ring.
+#[repr(C)]
 #[derive(Debug)]
 pub(crate) struct RingBuffer {
     len: usize,
+    ring: Box<[AtomicBool]>,
     /// Number of failures in the ring. Signed because, with concurrent calls on the same
     /// slot, the decrement of one call can land before the increment of another one.
     card: AtomicIsize,
-    ring: Box<[AtomicBool]>,
+    /// Separates the hot `index` atomic onto a distinct 64-byte cache line from
+    /// read-only metadata (`len`, `ring`) and `card`, eliminating false sharing
+    /// without raising `RingBuffer` alignment above 8 bytes.
+    _pad: [u8; 56],
     /// Number of calls recorded, the next slot is `index % len`.
     index: AtomicUsize,
 }
@@ -30,9 +35,23 @@ impl RingBuffer {
 
         RingBuffer {
             len,
-            card: AtomicIsize::new(0),
             ring: buf.into_boxed_slice(),
+            card: AtomicIsize::new(0),
+            _pad: [0; 56],
             index: AtomicUsize::new(0),
+        }
+    }
+
+    /// Computes `i % self.len`, using a fast path while filling (`i < len`) and a
+    /// single-cycle bitmask when `len` is a power of two.
+    #[inline]
+    fn slot_index(&self, i: usize) -> Option<usize> {
+        if i < self.len {
+            Some(i)
+        } else if self.len.is_power_of_two() {
+            Some(i & self.len.wrapping_sub(1))
+        } else {
+            i.checked_rem(self.len)
         }
     }
 
@@ -42,7 +61,7 @@ impl RingBuffer {
         // Wraps around at `usize::MAX` (never reached on 64-bit targets). Then, for one lap,
         // the slot order jumps and the first `len` calls report filling again, both harmless.
         let i = self.index.fetch_add(1, Relaxed);
-        let Some(slot) = i.checked_rem(self.len).and_then(|i| self.ring.get(i)) else {
+        let Some(slot) = self.slot_index(i).and_then(|idx| self.ring.get(idx)) else {
             // Unreachable: `len > 0` is checked by `RecloserBuilder::build`.
             return -1.0;
         };
@@ -58,7 +77,12 @@ impl RingBuffer {
         let card = match (val_old, val_new) {
             (false, true) => self.card.fetch_add(1, Relaxed).wrapping_add(1),
             (true, false) => self.card.fetch_sub(1, Relaxed).wrapping_sub(1),
-            _ => self.card.load(Relaxed),
+            _ => {
+                if i < self.len {
+                    return -1.0;
+                }
+                self.card.load(Relaxed)
+            }
         };
 
         // `fetch_add` hands out each index once, so exactly `len` calls fill the ring, even
@@ -130,6 +154,28 @@ mod tests {
         let failures = rb.ring.iter().filter(|b| b.load(Relaxed)).count();
         assert_eq!(rb.card.load(Relaxed), isize::try_from(failures).unwrap());
         assert_eq!(num_threads * loop_len * 3, rb.index.load(Relaxed));
+    }
+
+    #[test]
+    fn slot_index_exact() {
+        let rb0 = RingBuffer::new(0);
+        assert_eq!(rb0.slot_index(42), None);
+
+        for len in [1usize, 2, 3, 4, 5, 7, 8, 10, 16, 64, 100, 128, 200] {
+            let rb = RingBuffer::new(len);
+            for i in [
+                0usize,
+                1,
+                len.saturating_sub(1),
+                len,
+                len.saturating_add(1),
+                len.saturating_mul(3).saturating_add(len / 2),
+                usize::MAX - 1,
+                usize::MAX,
+            ] {
+                assert_eq!(rb.slot_index(i), i.checked_rem(len), "i={i}, len={len}");
+            }
+        }
     }
 
     #[test]
